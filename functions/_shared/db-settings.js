@@ -1,4 +1,4 @@
-﻿export const DEFAULT_SETTINGS = {
+export const DEFAULT_SETTINGS = {
   BOT_TOKEN: '',
   FORUM_GROUP_ID: '',
   ADMIN_IDS: '',
@@ -6,6 +6,7 @@
   VERIFICATION_TIMEOUT: '300',
   MAX_VERIFICATION_ATTEMPTS: '3',
   AUTO_UNBLOCK_ENABLED: 'true',
+  AUTO_DELETE_BANNED_TOPICS_ENABLED: 'true', // 每日 UTC+8 08:00 自动删除被封禁用户话题
   USER_MSG_DELETE_SECONDS: '30',
   INLINE_KB_MSG_DELETE_ENABLED: 'true',
   INLINE_KB_MSG_DELETE_SECONDS: '30',
@@ -26,10 +27,12 @@
   BOT_COMMAND_FILTER: 'true',
   WHITELIST_ENABLED: 'false',
   ADMIN_NOTIFY_ENABLED: 'false',
+  MSG_SENT_NOTIFY_ENABLED: 'true',
   LOGIN_SESSION_TTL: '86400',
   BOT_LOCALE: 'zh-hans', // 机器人语言：简中 / 繁中 / 英文
   ZALGO_FILTER_ENABLED: 'true',
   MESSAGE_FILTER_RULES: '[]',
+  MESSAGE_FILTER_AUTO_BAN_ENABLED: 'false',
   ACTIVE_DB: 'kv', // 当前启用的存储：KV / D1 / hyperdrive
   WEBHOOK_URL: '',
 }

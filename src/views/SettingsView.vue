@@ -1,4 +1,4 @@
-﻿<template>
+<template>
   <div class="page">
     <div class="page-header">
       <h2 class="page-title page-title-with-icon">
@@ -316,6 +316,14 @@
               <div class="divider"></div>
               <div class="toggle-row">
                 <div>
+                  <div class="toggle-label">{{ t('settings.feature.autoDeleteBannedTopics') }}</div>
+                  <div class="form-hint">{{ t('settings.feature.autoDeleteBannedTopicsHint') }}</div>
+                </div>
+                <label class="toggle"><input type="checkbox" v-model="autoDeleteBannedTopics" /><span class="toggle-slider"></span></label>
+              </div>
+              <div class="divider"></div>
+              <div class="toggle-row">
+                <div>
                   <div class="toggle-label">{{ t('settings.feature.whitelist') }}</div>
                   <div class="form-hint">{{ t('settings.feature.whitelistHint') }}</div>
                 </div>
@@ -336,6 +344,14 @@
                   <div class="form-hint">{{ t('settings.feature.adminNotifyHint') }}</div>
                 </div>
                 <label class="toggle"><input type="checkbox" v-model="adminNotifyEnabled" /><span class="toggle-slider"></span></label>
+              </div>
+              <div class="divider"></div>
+              <div class="toggle-row">
+                <div>
+                  <div class="toggle-label">{{ t('settings.feature.msgSentNotify') }}</div>
+                  <div class="form-hint">{{ t('settings.feature.msgSentNotifyHint') }}</div>
+                </div>
+                <label class="toggle"><input type="checkbox" v-model="msgSentNotifyEnabled" /><span class="toggle-slider"></span></label>
               </div>
               <div class="divider"></div>
               <div class="toggle-row">
@@ -393,6 +409,14 @@
               </span>
             </button>
             <div v-show="isSectionOpen('messageFilter')" class="settings-card-body">
+              <div class="toggle-row">
+                <div>
+                  <div class="toggle-label">{{ t('settings.feature.messageFilterAutoBan') }}</div>
+                  <div class="form-hint">{{ t('settings.feature.messageFilterAutoBanHint') }}</div>
+                </div>
+                <label class="toggle"><input type="checkbox" v-model="messageFilterAutoBan" /><span class="toggle-slider"></span></label>
+              </div>
+              <div class="divider"></div>
               <div class="form-hint">{{ t('settings.feature.messageFilterHint') }}</div>
 
               <div class="message-filter-guide">
@@ -674,12 +698,15 @@ const currentDbLabel = computed(() => {
 const boolProp = key => computed({ get: () => form.value[key] === 'true', set: v => { form.value[key] = v ? 'true' : 'false' } })
 const verifyEnabled = boolProp('VERIFICATION_ENABLED')
 const autoUnblock = boolProp('AUTO_UNBLOCK_ENABLED')
+const autoDeleteBannedTopics = boolProp('AUTO_DELETE_BANNED_TOPICS_ENABLED')
 const whitelistEnabled = boolProp('WHITELIST_ENABLED')
 const cmdFilter = boolProp('BOT_COMMAND_FILTER')
 const adminNotifyEnabled = boolProp('ADMIN_NOTIFY_ENABLED')
+const msgSentNotifyEnabled = boolProp('MSG_SENT_NOTIFY_ENABLED')
 const zalgoFilterEnabled = boolProp('ZALGO_FILTER_ENABLED')
 const inlineKbDeleteEnabled = boolProp('INLINE_KB_MSG_DELETE_ENABLED')
 const welcomeEnabled = boolProp('WELCOME_ENABLED')
+const messageFilterAutoBan = boolProp('MESSAGE_FILTER_AUTO_BAN_ENABLED')
 
 const adminList = computed({
   get: () => (form.value.ADMIN_IDS || '').split(',').map(s => s.trim()).filter(Boolean),

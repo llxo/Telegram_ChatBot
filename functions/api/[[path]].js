@@ -1,4 +1,4 @@
-﻿// functions/api/[[path]].js
+// functions/api/[[path]].js
 import { DB } from '../_shared/db.js';
 import { TG } from '../_shared/tg.js';
 import {
@@ -14,6 +14,7 @@ import { renderCaptchaPNG } from '../_shared/captcha.js';
 import { setupMiniAppMenu, getOrCreateThread, DEPLOY_VERSION } from '../_shared/bot.js';
 import { normalizeBotLocale, createBotT } from '../_shared/bot-i18n.js';
 import { exportBusinessDataSql, importBusinessDataSql, parseBusinessSql } from '../_shared/db-sql.js';
+import { cleanupBannedUserTopics } from '../_shared/topic-cleanup.js';
 import { createT, normalizeLocale } from '../../shared/i18n.js';
 
 /** 返回给前端时需要脱敏的密钥字段 */
@@ -56,6 +57,11 @@ function isWebAdmin(user) {
 /** 为用户列表附加 is_whitelisted，避免前端 N+1 */
 async function attachWhitelistFlags(db, payload) {
   if (!payload || !Array.isArray(payload.users)) return payload;
+  const wlEnabled = (await db.getSetting('WHITELIST_ENABLED')) === 'true';
+  if (!wlEnabled) {
+    const users = payload.users.map(u => u ? { ...u, is_whitelisted: false } : u);
+    return { ...payload, users };
+  }
   const users = await Promise.all(payload.users.map(async (u) => {
     if (!u) return u;
     if (u.is_blocked) return { ...u, is_whitelisted: false };
@@ -595,14 +601,16 @@ export async function onRequest({ request, env, waitUntil }) {
         'RECAPTCHA_V3_SITE_KEY', 'RECAPTCHA_V3_SECRET_KEY', 'RECAPTCHA_V3_SCORE_THRESHOLD',
         'HCAPTCHA_SITE_KEY', 'HCAPTCHA_SECRET_KEY',
         'WELCOME_ENABLED', 'WELCOME_MESSAGE', 'BOT_COMMAND_FILTER', 'WHITELIST_ENABLED',
-        'ADMIN_NOTIFY_ENABLED',
+        'ADMIN_NOTIFY_ENABLED', 'MSG_SENT_NOTIFY_ENABLED',
         'LOGIN_SESSION_TTL',
         'BOT_LOCALE',
         'ZALGO_FILTER_ENABLED',
         'MESSAGE_FILTER_RULES',
+        'MESSAGE_FILTER_AUTO_BAN_ENABLED',
         'WEBHOOK_URL',
       ];
 
+      const toUpdate = {};
       let shouldRefreshCommands = false;
       let botTokenChanged = false;
       for (const key of allowed) {
@@ -613,42 +621,63 @@ export async function onRequest({ request, env, waitUntil }) {
         const value = key === 'BOT_LOCALE'
           ? normalizeBotLocale(body[key])
           : String(body[key]);
-        await db.setSetting(key, value);
-        if (key === 'BOT_TOKEN' || key === 'BOT_LOCALE') shouldRefreshCommands = true;
-        if (key === 'BOT_TOKEN') botTokenChanged = true;
+
+        // Diff 增量对比：仅当配置值真正改变时才加入更新队列
+        const prevVal = String(previousSettings[key] ?? '');
+        if (value !== prevVal) {
+          toUpdate[key] = value;
+          if (key === 'BOT_TOKEN') botTokenChanged = true;
+          if (key === 'BOT_TOKEN' || key === 'BOT_LOCALE') shouldRefreshCommands = true;
+        }
       }
 
+      // 一次性批量写入真正变动的设置（避免循环串行单 key 写入）
+      if (Object.keys(toUpdate).length > 0) {
+        if (db.setSettings) {
+          await db.setSettings(toUpdate);
+        } else {
+          await Promise.all(Object.entries(toUpdate).map(([k, v]) => db.setSetting(k, v)));
+        }
+      }
+
+      // 异步处理 Telegram Webhook 及菜单按钮更新（使用 waitUntil，绝不阻塞当前响应）
       const nextBotToken = botTokenChanged
         ? String(body.BOT_TOKEN || '')
         : previousBotToken;
       if (botTokenChanged && previousBotToken && previousBotToken !== nextBotToken) {
-        try {
-          const webhookResult = await new TG(previousBotToken).deleteWebhook({ dropPendingUpdates: false });
-          if (!webhookResult?.ok) {
-            console.error('delete old webhook after bot token change failed:', webhookResult);
+        const deleteOldWhTask = (async () => {
+          try {
+            const webhookResult = await new TG(previousBotToken).deleteWebhook({ dropPendingUpdates: false });
+            if (!webhookResult?.ok) {
+              console.error('delete old webhook after bot token change failed:', webhookResult);
+            }
+          } catch (e) {
+            console.error('delete old webhook after bot token change failed:', e);
           }
-        } catch (e) {
-          console.error('delete old webhook after bot token change failed:', e);
-        }
+        })();
+        if (waitUntil) waitUntil(deleteOldWhTask);
+        else deleteOldWhTask.catch(() => {});
       }
 
       if (shouldRefreshCommands) {
-        try {
-          const latest = await db.getAllSettings();
-          if (latest.BOT_TOKEN) {
-            // 从 WEBHOOK_URL 提取 origin，拼接 Mini App URL
-            if (latest.WEBHOOK_URL) {
+        const refreshMenuTask = (async () => {
+          try {
+            const latest = await db.getAllSettings();
+            if (latest.BOT_TOKEN && latest.WEBHOOK_URL) {
               const origin = new URL(latest.WEBHOOK_URL).origin;
               await setupMiniAppMenu(new TG(latest.BOT_TOKEN), `${origin}/miniapp/`);
             }
+          } catch (e) {
+            console.error('refresh commands after settings save failed:', e);
           }
-        } catch (e) {
-          console.error('refresh commands after settings save failed:', e);
-        }
+        })();
+        if (waitUntil) waitUntil(refreshMenuTask);
+        else refreshMenuTask.catch(() => {});
       }
 
-      // 返回脱敏后的最新设置，方便前端同步展示
-      return j({ ok: true, settings: maskSettingsForClient(await db.getAllSettings()) });
+      // 返回最新设置给前端（若无变动直接复用，免去多余全量查库）
+      const updatedSettings = Object.keys(toUpdate).length > 0 ? await db.getAllSettings() : previousSettings;
+      return j({ ok: true, settings: maskSettingsForClient(updatedSettings) });
     } catch {
       return err(t('settings.saveFailed'), 500);
     }
@@ -1065,6 +1094,17 @@ export async function onRequest({ request, env, waitUntil }) {
     }
   }
 
+  // 手动触发清理所有被封禁用户的话题
+  if (path === '/topics/cleanup-banned' && request.method === 'POST') {
+    try {
+      const result = await cleanupBannedUserTopics({ db, kv: env.KV });
+      return j(result);
+    } catch (e) {
+      console.error('[API Error] topics.cleanupBanned:', e.message);
+      return err(e.message || 'Cleanup failed', 500);
+    }
+  }
+
   // 网页端向用户发送消息（文本 / 图片 / 文件）
   if (convMatch && request.method === 'POST') {
     try {
@@ -1308,7 +1348,11 @@ async function handleTelegramLogin(initData, db, kv, t, request) {
  * 在每次非写设置接口的请求中触发（fire-and-forget）。
  * 通过 KV 键 miniapp_menu_set 标记已设置，避免重复调用 Telegram Bot API。
  */
+let _miniAppMenuChecked = false;
 async function ensureMiniAppMenu(kv, db) {
+  if (_miniAppMenuChecked) return;
+  _miniAppMenuChecked = true;
+
   // 缓存键包含部署版本，版本变化（重新部署）时自动重新设置 Menu Button
   const cacheKey = `miniapp_menu_set:${DEPLOY_VERSION}`;
   const already = await kv.get(cacheKey).catch(() => null);
