@@ -140,6 +140,7 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_id);
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
+CREATE INDEX IF NOT EXISTS idx_users_blocked_thread ON users(is_blocked, thread_id);
 
 CREATE TABLE IF NOT EXISTS recent_convs (
   user_id BIGINT PRIMARY KEY,
@@ -184,7 +185,8 @@ CREATE TABLE IF NOT EXISTS users (
   is_permanent_block TINYINT DEFAULT 0,
   block_reason TEXT,
   blocked_by TEXT,
-  created_at TEXT
+  created_at TEXT,
+  INDEX idx_users_blocked_thread (is_blocked, thread_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS thread_map (
@@ -354,6 +356,12 @@ export class HyperdriveStore {
       [key, String(value)],
     )
   }
+  async setSettings(entries) {
+    if (!entries || typeof entries !== 'object') return
+    for (const [k, v] of Object.entries(entries)) {
+      await this.setSetting(k, v)
+    }
+  }
   async getAllSettings() {
     const rows = await this._all('SELECT key,value FROM settings')
     const s = { ...DEFAULT_SETTINGS }
@@ -424,6 +432,9 @@ export class HyperdriveStore {
     ])
     return { users, total: countRow?.cnt || 0 }
   }
+  async getBlockedUsersWithThread() {
+    return this._all('SELECT user_id, thread_id FROM users WHERE is_blocked=1 AND thread_id IS NOT NULL AND thread_id != 0')
+  }
   async getNormalUsers(page = 1, pageSize = 20) {
     const offset = (page - 1) * pageSize
     const [users, countRow] = await Promise.all([
@@ -442,6 +453,7 @@ export class HyperdriveStore {
       'INSERT INTO whitelist(user_id,reason,added_by,created_at) VALUES($1,$2,$3,$4) ON CONFLICT(user_id) DO UPDATE SET reason=EXCLUDED.reason,added_by=EXCLUDED.added_by,created_at=EXCLUDED.created_at',
       [userId, reason, addedBy, new Date().toISOString()],
     )
+    await this.unblockUser(userId)
   }
   async removeFromWhitelist(userId) { await this._execute('DELETE FROM whitelist WHERE user_id=$1', [userId]) }
   async getWhitelist(page = 1, pageSize = 20) {

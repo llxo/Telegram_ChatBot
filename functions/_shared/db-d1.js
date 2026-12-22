@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS web_users (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_id);
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
+CREATE INDEX IF NOT EXISTS idx_users_blocked_thread ON users(is_blocked, thread_id);
 `
 
 export class D1Store {
@@ -56,6 +57,13 @@ export class D1Store {
   // Settings
   async getSetting(key) { const r = await this.first('SELECT value FROM settings WHERE key=?', key); return r?.value ?? null }
   async setSetting(key, value) { await this.exec('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)', key, value) }
+  async setSettings(entries) {
+    if (!entries || typeof entries !== 'object') return
+    const keys = Object.keys(entries)
+    if (!keys.length) return
+    const stmts = keys.map(k => this.d1.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)').bind(k, String(entries[k])))
+    await this.d1.batch(stmts)
+  }
   async getAllSettings() {
     const rows = await this.all('SELECT key,value FROM settings')
     const s = { ...DEFAULT_SETTINGS }
@@ -118,6 +126,9 @@ export class D1Store {
     ])
     return { users, total: countRow?.cnt || 0 }
   }
+  async getBlockedUsersWithThread() {
+    return this.all('SELECT user_id, thread_id FROM users WHERE is_blocked=1 AND thread_id IS NOT NULL AND thread_id != 0 AND thread_id != ""')
+  }
   async getNormalUsers(page = 1, pageSize = 20) {
     const offset = (page - 1) * pageSize
     const [users, countRow] = await Promise.all([
@@ -132,6 +143,7 @@ export class D1Store {
   async isWhitelisted(userId) { return !!(await this.first('SELECT 1 FROM whitelist WHERE user_id=?', userId)) }
   async addToWhitelist(userId, reason, addedBy) {
     await this.exec('INSERT OR REPLACE INTO whitelist(user_id,reason,added_by,created_at) VALUES(?,?,?,?)', userId, reason, addedBy, new Date().toISOString())
+    await this.unblockUser(userId)
   }
   async removeFromWhitelist(userId) { await this.exec('DELETE FROM whitelist WHERE user_id=?', userId) }
   async getWhitelist(page = 1, pageSize = 20) {
