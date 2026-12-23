@@ -198,8 +198,20 @@ export class KVStore {
     this._cacheSet(key, parsed, 60000)
     return parsed
   }
+  // 绕过模块级缓存直接读 KV，避免 Cloudflare 多 isolate 下封禁状态读到旧值
+  async getUserFresh(userId) {
+    if (!userId) return null
+    const key = `user:${userId}`
+    const d = await this.kv.get(key)
+    let parsed = null
+    if (d) {
+      try { parsed = JSON.parse(d) } catch { parsed = null }
+    }
+    this._cacheSet(key, parsed, parsed ? 60000 : this.negativeCacheTtlMs)
+    return parsed
+  }
   async upsertUser(u) {
-    const ex = await this.getUser(u.user_id)
+    const ex = await this.getUserFresh(u.user_id)
     const rec = { ...ex, ...u, created_at: ex?.created_at || new Date().toISOString() }
     await this.kv.put(`user:${u.user_id}`, JSON.stringify(rec))
     this._cacheSet(`user:${u.user_id}`, rec, 60000)
@@ -210,9 +222,10 @@ export class KVStore {
     }
     if (u.username) await this.kv.put(`username:${u.username.toLowerCase()}`, String(u.user_id))
     _invalidateUsersList()
+    return rec
   }
   async setUserThread(userId, threadId) {
-    const u = await this.getUser(userId)
+    const u = await this.getUserFresh(userId)
     if (u) {
       u.thread_id = threadId
       await this.kv.put(`user:${userId}`, JSON.stringify(u))
@@ -229,7 +242,7 @@ export class KVStore {
     return uid ? this.getUser(parseInt(uid, 10)) : null
   }
   async setUserVerified(userId, v) {
-    const u = await this.getUser(userId)
+    const u = await this.getUserFresh(userId)
     if (u) {
       u.is_verified = v ? 1 : 0
       await this.kv.put(`user:${userId}`, JSON.stringify(u))
@@ -238,7 +251,7 @@ export class KVStore {
     _invalidateUsersList()
   }
   async blockUser(userId, reason, blockedBy, permanent) {
-    const u = await this.getUser(userId)
+    const u = await this.getUserFresh(userId)
     if (u) {
       Object.assign(u, { is_blocked: 1, is_permanent_block: permanent ? 1 : 0, block_reason: reason, blocked_by: blockedBy })
       await this.kv.put(`user:${userId}`, JSON.stringify(u))
@@ -252,7 +265,7 @@ export class KVStore {
     _invalidateUsersList()
   }
   async unblockUser(userId) {
-    const u = await this.getUser(userId)
+    const u = await this.getUserFresh(userId)
     if (u) {
       Object.assign(u, { is_blocked: 0, is_permanent_block: 0, block_reason: null, blocked_by: null })
       await this.kv.put(`user:${userId}`, JSON.stringify(u))
@@ -262,7 +275,7 @@ export class KVStore {
     _invalidateUsersList()
   }
   async updateUsername(userId, newUsername) {
-    const u = await this.getUser(userId)
+    const u = await this.getUserFresh(userId)
     if (u) {
       if (u.username) await this.kv.delete(`username:${u.username.toLowerCase()}`)
       u.username = newUsername
@@ -512,7 +525,7 @@ export class KVStore {
     _invalidateListsContaining('recent:')
   }
   async clearUserThread(userId) {
-    const u = await this.getUser(userId)
+    const u = await this.getUserFresh(userId)
     if (u) {
       if (u.thread_id) await this.kv.delete(`thread:${u.thread_id}`)
       u.thread_id = null
@@ -534,6 +547,7 @@ export class KVStore {
     await this.clearUserThread(uid).catch(() => {})
     await this.removeFromWhitelist(uid).catch(() => {})
     await this.kv.delete(`blocked_thread:${uid}`).catch(() => {})
+    await this.kv.delete(`buffer:state:${uid}`).catch(() => {})
 
     if (u.username) await this.kv.delete(`username:${String(u.username).toLowerCase()}`).catch(() => {})
     await this.kv.delete(`user:${uid}`).catch(() => {})
@@ -685,6 +699,8 @@ export class KVStore {
       'msg:',
       'recent:',
       'thread:',
+      'blocked_thread:',
+      'buffer:',
       'verify:',
       'pending:',
       'pending_appeal:',

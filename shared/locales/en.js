@@ -321,6 +321,8 @@ const messages = {
   "settings.verify.timeoutHint": "User must complete verification within this time. Range: 60-3600 seconds.",
   "settings.verify.maxAttempts": "Max attempts",
   "settings.verify.maxAttemptsHint": "User must re-send message after exhausting all attempts. Range: 1-10.",
+  "settings.verify.bufferObserveSeconds": "New user buffer observation (seconds)",
+  "settings.verify.bufferObserveSecondsHint": "New users enter the buffer pool after passing verification; a topic is created and buffered messages are forwarded only after this period with no violations. Users who hit a filter rule with auto-ban enabled never get a topic. Range: 0-3600 seconds.",
   "settings.feature.autoUnblock": "Auto appeal unblock",
   "settings.feature.autoUnblockHint": "Allow blocked users to submit appeals",
   "settings.feature.autoDeleteBannedTopics": "Auto delete banned user topics",

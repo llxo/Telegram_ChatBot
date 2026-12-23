@@ -2,6 +2,12 @@ import { TG, esc, name, msgType, extractFileId, packMediaContent } from './tg.js
 import { generateCode, generateWrongOptions } from './captcha.js';
 import { createBotT, getBotCommands, normalizeBotLocale } from './bot-i18n.js';
 import {
+  bufferMessage,
+  clearBufferState,
+  getBufferState,
+  startBufferObservation,
+} from './user-buffer.js';
+import {
   findMatchedMessageFilterRule,
   getMessageFilterRuleLabel,
   normalizeMessageFilterRule,
@@ -132,6 +138,8 @@ function scheduleVerifyTimeout({ waitUntil, tg, db, kv, userId, timeout, verifyM
     // 清理 webverify KV
     if (v?.web_verify_id) await kv.delete(`webverify:${v.web_verify_id}`).catch(() => {});
     await db.delVerify(userId).catch(() => {});
+    // 验证超时：清空该用户缓冲池，避免很久以前的消息在重新验证后被补发
+    await clearBufferState(kv, userId).catch(() => {});
     // 仅当 pending 仍指向原始消息时才删除，避免丢失用户后续消息
     const pendingRaw = await kv.get(`pending:${userId}`).catch(() => null);
     if (pendingRaw) {
@@ -174,6 +182,10 @@ function parseBoundedInt(raw, fallback, min, max) {
 
 function getUserMsgDeleteSeconds(settings) {
   return parseBoundedInt(settings?.USER_MSG_DELETE_SECONDS || '30', 30, 0, 600);
+}
+
+function getBufferObserveSeconds(settings) {
+  return parseBoundedInt(settings?.BUFFER_OBSERVE_SECONDS ?? '30', 30, 0, 86400);
 }
 
 function getInlineKbMsgDeleteSeconds(settings) {
@@ -516,8 +528,9 @@ export async function getOrCreateThread(tg, db, user, groupId, kv, t) {
     return null;
   }
 
-  // 先检查是否已有话题
-  const existing = await db.getUser(user.id);
+  // 先检查是否已有话题（被封禁用户永远不创建话题）
+  const existing = db.getUserFresh ? await db.getUserFresh(user.id) : await db.getUser(user.id);
+  if (existing?.is_blocked) return null;
   if (existing?.thread_id) return existing.thread_id;
 
   // 使用原子锁（compare-and-set）避免重复创建话题
@@ -526,7 +539,8 @@ export async function getOrCreateThread(tg, db, user, groupId, kv, t) {
     `thread:${user.id}`,
     async () => {
       // 获取锁后再次检查，防止上一个持有者已创建
-      const u2 = await db.getUser(user.id);
+      const u2 = db.getUserFresh ? await db.getUserFresh(user.id) : await db.getUser(user.id);
+      if (u2?.is_blocked) return null;
       if (u2?.thread_id) return u2.thread_id;
 
       const baseTopicName = name(user) || t('thread.userTopic', { id: user.id });
@@ -600,6 +614,89 @@ function buildCardText(user, u, t, isWl = false) {
     `${t('card.language')}：${user.language_code || t('list.none')}\n` +
     `${t('card.firstContact')}：${fmtUtc8(u?.created_at, t)}\n` +
     `${t('card.status')}：${statusText}`;
+}
+
+function buildBufferedMsgItem(msg, t) {
+  const type = msgType(msg);
+  const fileId = extractFileId(msg);
+  let content;
+  if (fileId && type !== 'text') content = packMediaContent(fileId, msg.caption || '');
+  else content = msg.text || msg.caption || t('content.media');
+  return {
+    messageId: msg.message_id,
+    chatId: msg.chat.id,
+    messageType: type,
+    content,
+  };
+}
+
+/**
+ * 观察期满自动放行：延迟到观察期结束后创建话题并补发缓冲消息。
+ * 同时依赖后续消息到达时的 lazy 检查兜底（Cloudflare waitUntil 生命周期有限）。
+ */
+export function scheduleBufferRelease({ waitUntil, tg, db, kv, settings, groupId, userId, t }) {
+  if (!kv || !userId) return;
+  const observeSeconds = getBufferObserveSeconds(settings);
+  const delay = Math.max(0, observeSeconds * 1000) + 100;
+  let fired = false;
+
+  const run = async () => {
+    if (fired) return;
+    fired = true;
+    try {
+      const latest = db.getUserFresh ? await db.getUserFresh(userId) : await db.getUser(userId);
+      if (!latest || latest.is_blocked) {
+        await clearBufferState(kv, userId);
+        return;
+      }
+      if (latest.thread_id) return; // 已经由后续消息触发放行
+      const state = await getBufferState(kv, userId);
+      if (!state.observe_started_at) return;
+      const currentObserveSeconds = getBufferObserveSeconds(settings);
+      if (Date.now() - state.observe_started_at < currentObserveSeconds * 1000) return;
+      if (!groupId || isNaN(groupId) || !settings?.BOT_TOKEN) return;
+
+      const client = tg || new TG(settings.BOT_TOKEN);
+      const threadUser = { ...latest, id: latest.user_id ?? latest.id };
+      const tid = await getOrCreateThread(client, db, threadUser, groupId, kv, t);
+      if (!tid) return;
+      await flushBufferedMessagesToThread({ tg: client, db, kv, userId, groupId, threadId: tid, t, state });
+    } catch (e) {
+      console.error('[buffer-release] failed:', e);
+    }
+  };
+
+  const timer = setTimeout(run, delay);
+  if (timer && timer.unref) timer.unref();
+  if (waitUntil) {
+    waitUntil(new Promise((resolve) => {
+      const t2 = setTimeout(() => { run().finally(resolve); }, delay);
+      if (t2 && t2.unref) t2.unref();
+    }));
+  }
+}
+
+async function flushBufferedMessagesToThread({ tg, db, kv, userId, groupId, threadId, t, state: preloadedState }) {
+  const state = preloadedState || await getBufferState(kv, userId);
+  for (const item of state.items) {
+    if (!item?.messageId) continue;
+    const chatId = item.chatId ?? userId;
+    const shouldForward = await shouldProcessMessageOnce(kv, 'user-to-admin-thread', chatId, item.messageId);
+    if (!shouldForward) continue;
+    const res = await tg.copyMsg({ chatId: groupId, fromChatId: chatId, msgId: item.messageId, threadId });
+    if (res?.ok) {
+      await db.addMsg({
+        userId,
+        direction: 'incoming',
+        content: item.content || t('content.media'),
+        messageType: item.messageType || 'text',
+        telegramMessageId: item.messageId,
+      }).catch((e) => console.error('record buffered msg failed:', e));
+    } else {
+      console.warn('flush buffered msg failed:', item.messageId, res);
+    }
+  }
+  await clearBufferState(kv, userId);
 }
 
 async function sendToUserThreadOrAdminDm({ tg, db, settings, waitUntil, groupId, adminIds, userId, text, kb }) {
@@ -800,12 +897,6 @@ async function handleMsg(msg, { tg, db, kv, settings, baseUrl, t, waitUntil }) {
   const user = msg.from;
   if (!user || user.is_bot) return;
 
-  // ── Web App 数据 — 必须在所有其他处理之前 ────────────────────────────────
-  if (msg.web_app_data) {
-    await handleWebAppVerify(msg, user, { tg, db, kv, settings, t, waitUntil });
-    return;
-  }
-
   const groupId  = parseInt(settings.FORUM_GROUP_ID, 10);
   const adminIds = parseAdminIds(settings.ADMIN_IDS);
 
@@ -815,6 +906,8 @@ async function handleMsg(msg, { tg, db, kv, settings, baseUrl, t, waitUntil }) {
     if (msg.text?.startsWith('/')) return;   // avoid accidental command forwarding
     const target = await db.getUserByThread(msg.message_thread_id);
     if (!target) return;
+    const targetFresh = db.getUserFresh ? await db.getUserFresh(target.user_id) : target;
+    if (targetFresh?.is_blocked) return; // 被封禁用户完全静默，不转发任何内容
 
     const shouldForward = await shouldProcessMessageOnce(kv, 'admin-topic-forward', msg.chat.id, msg.message_id);
     if (!shouldForward) return;
@@ -847,8 +940,8 @@ async function handleMsg(msg, { tg, db, kv, settings, baseUrl, t, waitUntil }) {
 
   if (msg.chat.type !== 'private') return;
 
-  // 更新用户信息
-  await db.upsertUser({
+  // 更新用户信息（KV 实现直接返回最新记录，避免再额外读一次 KV）
+  const savedUser = await db.upsertUser({
     user_id: user.id, username: user.username,
     first_name: user.first_name, last_name: user.last_name, language_code: user.language_code,
   });
@@ -856,6 +949,16 @@ async function handleMsg(msg, { tg, db, kv, settings, baseUrl, t, waitUntil }) {
   // ── 管理员私聊：控制面板或命令处理 ──────────────────────────────────────
   if (adminIds.includes(user.id)) {
     await handleAdminPrivateMsg(msg, user, { tg, db, kv, settings, groupId, t, waitUntil });
+    return;
+  }
+
+  // ── 封禁用户：完全静默（不回复、不建话题、不申诉、不打扰管理员）────────────
+  const freshUser = savedUser || (db.getUserFresh ? await db.getUserFresh(user.id) : await db.getUser(user.id));
+  if (freshUser?.is_blocked) return;
+
+  // ── Web App 数据 ─────────────────────────────────────────────────────────
+  if (msg.web_app_data) {
+    await handleWebAppVerify(msg, user, { tg, db, kv, settings, t, waitUntil });
     return;
   }
 
@@ -902,68 +1005,10 @@ async function handleMsg(msg, { tg, db, kv, settings, baseUrl, t, waitUntil }) {
     if (settings.BOT_COMMAND_FILTER === 'true') return; // swallow unknown commands
   }
 
-  // ── 白名单检查（特权用户豁免封禁、关键词过滤与人机验证）───────────────────────
+  // ── 白名单检查（特权用户豁免封禁、关键词过滤、人机验证与缓冲池）───────────────
   const whitelisted = settings.WHITELIST_ENABLED === 'true' && (await db.isWhitelisted(user.id));
-
-  // ── 封禁检查（非白名单用户）───────────────────────────────────────────────
-  const dbUser = await db.getUser(user.id);
-  if (!whitelisted && dbUser?.is_blocked) {
-    const isPermanentBlock = Boolean(dbUser.is_permanent_block);
-    const canAppeal = canUserAppeal(dbUser, settings);
-    const pendingAppeal = await kv.get(`pending_appeal:${user.id}`);
-
-    if (!canAppeal && pendingAppeal) {
-      await kv.delete(`pending_appeal:${user.id}`).catch(() => {});
-    }
-
-    if (canAppeal && pendingAppeal && msg.text && !msg.text.startsWith('/')) {
-      const appealText = msg.text.trim();
-      if (appealText) {
-        const who = `${name(user)} (${user.id})`;
-        const text = t('appeal.title', { who: esc(who), content: esc(appealText) });
-        const kb = [[
-          { text: t('appeal.approve'), callback_data: `apu:${user.id}` },
-          { text: t('appeal.reject'), callback_data: `apr:${user.id}` },
-        ]];
-
-        const delivery = await sendToUserThreadOrAdminDm({
-          tg,
-          db,
-          settings,
-          waitUntil,
-          groupId,
-          adminIds,
-          userId: user.id,
-          text,
-          kb,
-        });
-        await kv.delete(`pending_appeal:${user.id}`).catch(() => {});
-
-        if (delivery.sent) {
-          await tg.sendMsg({ chatId: user.id, text: t('appeal.submitted') });
-        } else {
-          await tg.sendMsg({ chatId: user.id, text: t('appeal.submitFail') });
-        }
-      }
-      return;
-    }
-
-    if (isPermanentBlock) {
-      await tg.sendMsg({ chatId: user.id, text: t('appeal.blockedPermanent') });
-    } else if (canAppeal) {
-      await sendUserMsg({
-        tg,
-        settings,
-        waitUntil,
-        chatId: user.id,
-        text: t('appeal.blockedCan'),
-        kb: [[{ text: t('appeal.start'), callback_data: 'appeal:start' }]],
-      });
-    } else {
-      await tg.sendMsg({ chatId: user.id, text: t('appeal.blocked') });
-    }
-    return;
-  }
+  const dbUser = freshUser;
+  const bufferedMsgItem = buildBufferedMsgItem(msg, t);
 
   if (!whitelisted) {
     // 仅对非白名单用户进行关键词屏蔽与自动封禁
@@ -972,6 +1017,8 @@ async function handleMsg(msg, { tg, db, kv, settings, baseUrl, t, waitUntil }) {
       if (settings.MESSAGE_FILTER_AUTO_BAN_ENABLED === 'true') {
         const banReason = t('admin.reason.filterBan') || '命中屏蔽规则自动封禁';
         await db.blockUser(user.id, banReason, 'system', false);
+        await clearBufferState(kv, user.id).catch(() => {});
+        return; // 广告最后一条命中规则：封禁、清空缓冲池、不建话题、保持静默
       }
       await sendUserMsg({
         tg,
@@ -985,6 +1032,13 @@ async function handleMsg(msg, { tg, db, kv, settings, baseUrl, t, waitUntil }) {
 
     // ── Verification ──────────────────────────────────────────────────────
     if (settings.VERIFICATION_ENABLED === 'true' && !dbUser?.is_verified) {
+      // 缓冲期消息先入池；观察计时不在此处开始，必须等验证通过后才开始
+      await bufferMessage(kv, user.id, bufferedMsgItem, {
+        startObserve: false,
+        observeSeconds: getBufferObserveSeconds(settings),
+      }).catch((e) => {
+        console.error('buffer pre-verify msg failed:', e);
+      });
       const lock = await withUserLock(
         kv,
         `verify-flow:${user.id}`,
@@ -1092,8 +1146,53 @@ async function handleMsg(msg, { tg, db, kv, settings, baseUrl, t, waitUntil }) {
     return;
   }
 
+  // ── 新用户缓冲池：验证通过后观察满 BUFFER_OBSERVE_SECONDS 才放行建话题 ──────
+  const needsBuffer = !whitelisted && !freshUser?.thread_id;
+  if (needsBuffer) {
+    const observeSeconds = getBufferObserveSeconds(settings);
+    const bufResult = await bufferMessage(kv, user.id, bufferedMsgItem, {
+      startObserve: true,
+      observeSeconds,
+    }).catch((e) => {
+      console.error('buffer msg failed:', e);
+      return null;
+    });
+
+    if (!bufResult?.due) {
+      if (bufResult?.startedNow) {
+        scheduleBufferRelease({
+          waitUntil, tg, db, kv, settings, groupId, userId: user.id, t,
+        });
+      }
+      return; // 观察期内不建话题、不转发、不打扰管理员
+    }
+
+    // 观察期满：再次确认未被封禁后再放行建话题并补发缓冲消息
+    const latestUser = db.getUserFresh ? await db.getUserFresh(user.id) : await db.getUser(user.id);
+    if (latestUser?.is_blocked) {
+      await clearBufferState(kv, user.id).catch(() => {});
+      return;
+    }
+    const releaseTid = await getOrCreateThread(tg, db, user, groupId, kv, t);
+    if (!releaseTid) {
+      const afterCreate = db.getUserFresh ? await db.getUserFresh(user.id) : await db.getUser(user.id);
+      if (afterCreate?.is_blocked) { await clearBufferState(kv, user.id).catch(() => {}); return; }
+      await tg.sendMsg({ chatId: user.id, text: t('sendFail') });
+      return;
+    }
+    await flushBufferedMessagesToThread({
+      tg, db, kv, userId: user.id, groupId, threadId: releaseTid, t, state: bufResult.state,
+    });
+    // 当前消息继续走下方正常转发流程（getOrCreateThread 会复用刚创建的话题）
+  }
+
   const tid = await getOrCreateThread(tg, db, user, groupId, kv, t);
-  if (!tid) { await tg.sendMsg({ chatId: user.id, text: t('sendFail') }); return; }
+  if (!tid) {
+    const latestUser = db.getUserFresh ? await db.getUserFresh(user.id) : await db.getUser(user.id);
+    if (latestUser?.is_blocked) return;
+    await tg.sendMsg({ chatId: user.id, text: t('sendFail') });
+    return;
+  }
 
   const shouldForward = await shouldProcessMessageOnce(kv, 'user-to-admin-thread', msg.chat.id, msg.message_id);
   if (!shouldForward) return;
@@ -1300,6 +1399,7 @@ async function handleAdminPrivateMsg(msg, user, { tg, db, kv, settings, groupId,
         return;
       }
       await db.blockUser(uid, t('admin.reason.commandBan'), user.id, true);
+      await clearBufferState(kv, uid).catch(() => {});
       await tg.sendMsg({ chatId: user.id, text: t('admin.banned', { uid: arg }) });
       return;
     }
@@ -1425,6 +1525,12 @@ async function handleCb(q, { tg, db, kv, settings, t, waitUntil }) {
   const isAdmin  = adminIds.includes(user.id);
 
   try {
+    // 被封禁用户的任何回调都完全静默忽略
+    if (!isAdmin) {
+      const cbUser = db.getUserFresh ? await db.getUserFresh(user.id) : await db.getUser(user.id);
+      if (cbUser?.is_blocked) return;
+    }
+
     // ── User callbacks ────────────────────────────────────────────────────────
     if (data === 'user:msg' || data === 'user:contact') {
       await editUserText({
@@ -1490,7 +1596,7 @@ async function handleCb(q, { tg, db, kv, settings, t, waitUntil }) {
     // ── Math verification ─────────────────────────────────────────────────────
     if (data.startsWith('v:')) {
       const sel = data.slice(2);
-      await handleVerifyAnswer(q, tg, db, kv, user, chatId, msgId, settings, groupId, sel, null, t);
+      await handleVerifyAnswer(q, tg, db, kv, user, chatId, msgId, settings, groupId, sel, null, t, waitUntil);
       return;
     }
 
@@ -1499,7 +1605,7 @@ async function handleCb(q, { tg, db, kv, settings, t, waitUntil }) {
       const match = data.match(/^iv:(.+):([a-f0-9]+)$/);
       if (!match) { await tg.answerCb({ id: q.id, text: t('verify.mismatch'), alert: true }); return; }
       const [, sel, captchaId] = match;
-      await handleVerifyAnswer(q, tg, db, kv, user, chatId, msgId, settings, groupId, sel, captchaId, t);
+      await handleVerifyAnswer(q, tg, db, kv, user, chatId, msgId, settings, groupId, sel, captchaId, t, waitUntil);
       return;
     }
 
@@ -1544,8 +1650,8 @@ async function handleCb(q, { tg, db, kv, settings, t, waitUntil }) {
         return;
       }
       await db.blockUser(uid, t('admin.reason.actionBan'), user.id, false);
+      await clearBufferState(kv, uid).catch(() => {});
       await refreshCard(tg, db, chatId, msgId, uid, message, t);
-      await tg.sendMsg({ chatId: uid, text: t('appeal.blocked') }).catch(() => {});
       await tg.answerCb({ id: q.id, text: t('cb.blocked') });
       return;
     }
@@ -1556,8 +1662,8 @@ async function handleCb(q, { tg, db, kv, settings, t, waitUntil }) {
         return;
       }
       await db.blockUser(uid, t('admin.reason.permanentBan'), user.id, true);
+      await clearBufferState(kv, uid).catch(() => {});
       await refreshCard(tg, db, chatId, msgId, uid, message, t);
-      await tg.sendMsg({ chatId: uid, text: t('appeal.blockedPermanent') }).catch(() => {});
       await tg.answerCb({ id: q.id, text: t('cb.permBlocked') });
       return;
     }
@@ -1636,7 +1742,7 @@ async function handleCb(q, { tg, db, kv, settings, t, waitUntil }) {
   }
 }
 
-async function handleVerifyAnswer(q, tg, db, kv, user, chatId, msgId, settings, groupId, sel, captchaId, t) {
+async function handleVerifyAnswer(q, tg, db, kv, user, chatId, msgId, settings, groupId, sel, captchaId, t, waitUntil) {
   const locked = await withUserLock(
     kv,
     `verify-answer:${user.id}`,
@@ -1646,6 +1752,7 @@ async function handleVerifyAnswer(q, tg, db, kv, user, chatId, msgId, settings, 
         if (v?.web_verify_id) await kv.delete(`webverify:${v.web_verify_id}`).catch(() => {});
         await db.delVerify(user.id);
         await kv.delete(`pending:${user.id}`).catch(() => {});
+        await clearBufferState(kv, user.id).catch(() => {});
         await tg.answerCb({ id: q.id, text: t('verify.expired'), alert: true });
         return;
       }
@@ -1654,8 +1761,6 @@ async function handleVerifyAnswer(q, tg, db, kv, user, chatId, msgId, settings, 
         return;
       }
 
-      // 从 settings 重新读取 groupId，防止调用方传入 NaN
-      const effectiveGroupId = groupId || parseInt(settings.FORUM_GROUP_ID, 10) || 0;
       const maxAtt = parseInt(settings.MAX_VERIFICATION_ATTEMPTS || '3', 10);
       if (sel === v.answer) {
         await db.setUserVerified(user.id, true);
@@ -1672,21 +1777,14 @@ async function handleVerifyAnswer(q, tg, db, kv, user, chatId, msgId, settings, 
         }
         await tg.sendMsg({ chatId, text: t('verify.success') }).catch(() => {});
 
-        // 使用 user.id 保持 dedup key 一致性
-        const pr = await kv.get(`pending:${user.id}`);
-        if (pr && effectiveGroupId) {
-          await kv.delete(`pending:${user.id}`);
-          const p = JSON.parse(pr);
-          const tid = await getOrCreateThread(tg, db, user, effectiveGroupId, kv, t);
-          if (tid && p.msgId) {
-            const shouldForward = await shouldProcessMessageOnce(kv, 'verified-user-forward', user.id, p.msgId);
-            if (shouldForward) {
-              await tg.copyMsg({ chatId: effectiveGroupId, fromChatId: chatId, msgId: p.msgId, threadId: tid });
-              await db.addMsg({ userId: user.id, direction: 'incoming', content: t('content.verifiedForwarded') });
-              await tg.sendMsg({ chatId: user.id, text: t('sentAfterVerify') });
-            }
-          }
-        }
+        // 验证通过只开始缓冲观察计时，不立即建话题/转发；观察期满后放行
+        await kv.delete(`pending:${user.id}`).catch(() => {});
+        await startBufferObservation(kv, user.id).catch((e) => console.error('start buffer observation failed:', e));
+        scheduleBufferRelease({
+          waitUntil, tg, db, kv, settings,
+          groupId: groupId || parseInt(settings.FORUM_GROUP_ID, 10) || 0,
+          userId: user.id, t,
+        });
         await tg.answerCb({ id: q.id }).catch(() => {});
       } else {
         await db.incVerify(user.id);
@@ -1694,6 +1792,7 @@ async function handleVerifyAnswer(q, tg, db, kv, user, chatId, msgId, settings, 
         if (att >= maxAtt) {
           await db.delVerify(user.id);
           await kv.delete(`pending:${user.id}`).catch(() => {}); // 尝试次数用尽，清理待处理记录
+          await clearBufferState(kv, user.id).catch(() => {});
           if (captchaId) await kv.delete(`captcha_render:${captchaId}`);
           await tg.editText({ chatId, msgId, text: t('verify.tooMany'), kb: [] }).catch(() => {});
           await tg.answerCb({ id: q.id }).catch(() => {});
@@ -1775,7 +1874,6 @@ async function handleWebAppVerify(msg, user, { tg, db, kv, settings, t, waitUnti
 
   // 清理验证和待处理记录（用户已在服务端标记 verified）
   await db.delVerify(user.id).catch(() => {});
-  const pendingRaw = await kv.get(`pending:${user.id}`).catch(() => null);
   await kv.delete(`pending:${user.id}`).catch(() => {});
 
   // 删除验证消息
@@ -1795,24 +1893,13 @@ async function handleWebAppVerify(msg, user, { tg, db, kv, settings, t, waitUnti
   // 发送成功通知
   await tg.sendMsg({ chatId: user.id, text: t('verify.success') }).catch(() => {});
 
-  // 转发待处理消息
-  const groupId = parseInt(settings.FORUM_GROUP_ID, 10);
-  if (pendingRaw && groupId) {
-    try {
-      const p = JSON.parse(pendingRaw);
-      const tid = await getOrCreateThread(tg, db, user, groupId, kv, t);
-      if (tid && p.msgId) {
-        const shouldForward = await shouldProcessMessageOnce(kv, 'verified-user-forward', user.id, p.msgId);
-        if (shouldForward) {
-          await tg.copyMsg({ chatId: groupId, fromChatId: user.id, msgId: p.msgId, threadId: tid });
-          await db.addMsg({ userId: user.id, direction: 'incoming', content: t('content.verifiedForwarded') });
-          await tg.sendMsg({ chatId: user.id, text: t('sentAfterVerify') });
-        }
-      }
-    } catch (e) {
-      console.error('[web_app_verify] forward pending failed:', e);
-    }
-  }
+  // 验证通过只开始缓冲观察计时，不建话题/不转发；观察期满后放行
+  await startBufferObservation(kv, user.id).catch((e) => console.error('[web_app_verify] start buffer observation failed:', e));
+  scheduleBufferRelease({
+    waitUntil, tg, db, kv, settings,
+    groupId: parseInt(settings.FORUM_GROUP_ID, 10),
+    userId: user.id, t,
+  });
   }, { ttlSeconds: 60, retries: 4, waitMs: 80 });
 
   if (!locked.acquired) {

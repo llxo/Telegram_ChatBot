@@ -292,6 +292,14 @@
                   <input v-model.number="form.MAX_VERIFICATION_ATTEMPTS" type="number" min="1" max="10" style="width:90px" />
                 </div>
               </template>
+              <div class="divider"></div>
+              <div class="toggle-row">
+                <div>
+                  <div class="toggle-label">{{ t('settings.verify.bufferObserveSeconds') }}</div>
+                  <div class="form-hint">{{ t('settings.verify.bufferObserveSecondsHint') }}</div>
+                </div>
+                <input v-model.number="form.BUFFER_OBSERVE_SECONDS" type="number" min="0" max="3600" style="width:90px" />
+              </div>
             </div>
           </div>
 

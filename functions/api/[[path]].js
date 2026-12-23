@@ -11,10 +11,11 @@ import {
 import { ensureAdminInitializedOnce, getBootstrapStatus, isBootstrapAdminDisabled, registerInitialAdmin, adoptBootstrapAdmin, BootstrapError } from '../_shared/admin-bootstrap.js';
 import { verifyTOTP, generateTOTPSecret } from '../_shared/totp.js';
 import { renderCaptchaPNG } from '../_shared/captcha.js';
-import { setupMiniAppMenu, getOrCreateThread, DEPLOY_VERSION } from '../_shared/bot.js';
+import { setupMiniAppMenu, getOrCreateThread, scheduleBufferRelease, DEPLOY_VERSION } from '../_shared/bot.js';
 import { normalizeBotLocale, createBotT } from '../_shared/bot-i18n.js';
 import { exportBusinessDataSql, importBusinessDataSql, parseBusinessSql } from '../_shared/db-sql.js';
 import { cleanupBannedUserTopics } from '../_shared/topic-cleanup.js';
+import { startBufferObservation, clearBufferState } from '../_shared/user-buffer.js';
 import { createT, normalizeLocale } from '../../shared/i18n.js';
 
 /** 返回给前端时需要脱敏的密钥字段 */
@@ -416,25 +417,20 @@ export async function onRequest({ request, env, waitUntil }) {
           const botT = createBotT(locale);
           await tg.sendMsg({ chatId: userId, text: botT('verify.success') }).catch(() => {});
 
-          // 转发待处理消息
-          const pendingRaw = await kv.get(`pending:${userId}`).catch(() => null);
-          if (pendingRaw) {
-            await kv.delete(`pending:${userId}`).catch(() => {});
-            try {
-              const p = JSON.parse(pendingRaw);
-              const groupId = parseInt(await db.getSetting('FORUM_GROUP_ID').catch(() => '0'), 10);
-              if (groupId && p.msgId) {
-                const realUser = await db.getUser(userId).catch(() => null);
-                const threadUser = realUser || { id: userId, first_name: '' };
-                const tid = await getOrCreateThread(tg, db, threadUser, groupId, kv, botT);
-                if (tid) {
-                  await tg.copyMsg({ chatId: groupId, fromChatId: userId, msgId: p.msgId, threadId: tid });
-                  await db.addMsg({ userId, direction: 'incoming', content: 'verified-forwarded' });
-                  await tg.sendMsg({ chatId: userId, text: botT('sentAfterVerify') }).catch(() => {});
-                }
-              }
-            } catch (e) {
-              console.error('[api/verify] forward pending failed:', e);
+          // 验证通过只开始缓冲观察计时，不立即建话题/转发；观察期满后放行
+          await startBufferObservation(kv, userId).catch((e) => console.error('[api/verify] start buffer observation failed:', e));
+          await kv.delete(`pending:${userId}`).catch(() => {});
+          const settings = await db.getAllSettings().catch(() => null);
+          if (settings) {
+            const realUser = db.getUserFresh
+              ? await db.getUserFresh(userId).catch(() => null)
+              : await db.getUser(userId).catch(() => null);
+            if (realUser) {
+              scheduleBufferRelease({
+                waitUntil, tg, db, kv, settings,
+                groupId: parseInt(settings.FORUM_GROUP_ID, 10),
+                userId, t: botT,
+              });
             }
           }
         } catch (e) {
@@ -593,6 +589,8 @@ export async function onRequest({ request, env, waitUntil }) {
         'BOT_TOKEN', 'FORUM_GROUP_ID', 'ADMIN_IDS',
         'VERIFICATION_ENABLED', 'VERIFICATION_TIMEOUT', 'MAX_VERIFICATION_ATTEMPTS',
         'AUTO_UNBLOCK_ENABLED',
+        'AUTO_DELETE_BANNED_TOPICS_ENABLED',
+        'BUFFER_OBSERVE_SECONDS',
         'INLINE_KB_MSG_DELETE_ENABLED', 'INLINE_KB_MSG_DELETE_SECONDS',
         'USER_MSG_DELETE_SECONDS',
         'CAPTCHA_TYPE', 'CAPTCHA_SITE_URL',
@@ -970,6 +968,7 @@ export async function onRequest({ request, env, waitUntil }) {
         const adminIds = parseAdminIds(settings.ADMIN_IDS);
         if (adminIds.includes(uid)) return err(t('users.cannotBanAdmin'), 400);
         await db.blockUser(uid, body.reason || t('users.reason.webUi'), webUser.id, body.permanent === true);
+        await clearBufferState(kv, uid).catch(() => {});
       } else {
         await db.unblockUser(uid);
       }

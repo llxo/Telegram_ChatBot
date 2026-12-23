@@ -321,6 +321,8 @@ const messages = {
   "settings.verify.timeoutHint": "用户必须在此时间内完成验证，超时需重新发送消息。范围 60-3600 秒。",
   "settings.verify.maxAttempts": "最多尝试次数",
   "settings.verify.maxAttemptsHint": "验证失败达上限后需重新发送消息。范围 1-10 次。",
+  "settings.verify.bufferObserveSeconds": "新用户缓冲观察期（秒）",
+  "settings.verify.bufferObserveSecondsHint": "新用户在验证通过后进入缓冲池观察，期满且无违规才创建话题并补发消息。期间命中屏蔽规则并触发自动封禁的用户永远不会建话题。范围 0-3600 秒。",
   "settings.feature.autoUnblock": "自动解封申诉",
   "settings.feature.autoUnblockHint": "允许封禁用户发起申诉",
   "settings.feature.autoDeleteBannedTopics": "定时删除封禁用户话题",

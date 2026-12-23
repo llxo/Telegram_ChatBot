@@ -66,6 +66,10 @@ export class DB {
   async getAllSettings() { return (await this._store()).getAllSettings() }
 
   async getUser(id) { return (await this._store()).getUser(id) }
+  async getUserFresh(id) {
+    const store = await this._store()
+    return typeof store.getUserFresh === 'function' ? store.getUserFresh(id) : store.getUser(id)
+  }
   async upsertUser(u) { return (await this._store()).upsertUser(u) }
   async setUserThread(uid, tid) { return (await this._store()).setUserThread(uid, tid) }
   async getUserByThread(tid) { return (await this._store()).getUserByThread(tid) }

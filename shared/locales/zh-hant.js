@@ -309,6 +309,8 @@ const messages = {
   "settings.verify.timeoutHint": "用戶必須在此時間內完成驗證，逾時需重新傳送訊息。範圍 60-3600 秒。",
   "settings.verify.maxAttempts": "最多嘗試次數",
   "settings.verify.maxAttemptsHint": "驗證失敗達上限後需重新傳送訊息。範圍 1-10 次。",
+  "settings.verify.bufferObserveSeconds": "新用戶緩衝觀察期（秒）",
+  "settings.verify.bufferObserveSecondsHint": "新用戶在驗證通過後進入緩衝池觀察，期滿且無違規才建立話題並補發訊息。期間命中屏蔽規則並觸發自動封禁的用戶永遠不會建話題。範圍 0-3600 秒。",
   "settings.feature.autoUnblock": "自動解封申訴",
   "settings.feature.autoUnblockHint": "允許被封鎖使用者發起申訴",
   "settings.feature.autoDeleteBannedTopics": "定時刪除封鎖使用者話題",
